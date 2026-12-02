@@ -444,9 +444,19 @@ class SettingsPage(
         }
         card.addView(themeHint)
 
-        sliderRow(card, "cardAlpha", "卡片透明度", { "$it%" }, 0, 100) {
+        sliderRow(card, "cardAlpha", "轮廓透明度", { "$it%" }, 0, 100) {
             copy(cardAlphaPercent = it)
         }
+        card.addView(
+            activity.textView(
+                "卡片底色始终透明，不会遮挡下层应用；这里调整的是圆角描边与左侧强调条的可见度。",
+                11f,
+                Palette.MUTED,
+            ).apply {
+                setPadding(0, activity.dp(2), 0, activity.dp(4))
+                setLineSpacing(0f, 1.25f)
+            },
+        )
         card.addView(activity.divider())
         sliderRow(card, "alpha", "文字透明度", { "$it%" }, 20, 100) {
             copy(alphaPercent = it)
@@ -475,7 +485,7 @@ class SettingsPage(
                 update {
                     it.copy(
                         cardStyle = CardStyle.BUBBLE,
-                        cardAlphaPercent = 92,
+                        cardAlphaPercent = 0,
                         alphaPercent = 100,
                         cardTheme = CardTheme.LIGHT,
                         positionPercent = 12,

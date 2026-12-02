@@ -161,8 +161,8 @@
     background: linear-gradient(135deg,#EDF2FB,#E6EEFB); }
   .preview .pill { position: absolute; left: 14px; top: 50%; transform: translateY(-50%);
     display: flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 15px;
-    background: rgba(255,255,255,.92); border: 1px solid rgba(30,64,120,.16);
-    box-shadow: 0 4px 12px rgba(15,40,80,.10); font-size: 15px; font-weight: 700; color: #101B2D; }
+    background: transparent; font-size: 15px; font-weight: 700; color: #101B2D;
+    text-shadow: 0 0 3px #FFFFFF, 0 0 3px #FFFFFF, 0 1px 2px rgba(255,255,255,.9); }
 
   /* 弹幕演示 */
   .chat { position: absolute; inset: 0;
@@ -190,9 +190,9 @@
 
   .danmaku-band { position: absolute; left: 0; right: 0; top: 500px; height: 190px; }
   .dan { position: absolute; display: flex; align-items: center; gap: 7px; padding: 6px 12px;
-    border-radius: 15px; background: rgba(255,255,255,.94); font-size: 16px; font-weight: 700;
-    white-space: nowrap; color: #101B2D; border: 1px solid rgba(30,64,120,.14);
-    box-shadow: 0 5px 16px rgba(15,40,80,.16); }
+    border-radius: 15px; background: transparent; font-size: 16px; font-weight: 700;
+    white-space: nowrap; color: #101B2D;
+    text-shadow: 0 0 3px #FFFFFF, 0 0 3px #FFFFFF, 0 1px 2px rgba(255,255,255,.9); }
   .dan.card { border-radius: 11px; }
   .dan .bar { width: 3.5px; align-self: stretch; border-radius: 2px; background: #2563EB; margin-left: -4px; }
   .dan .ic { width: 17px; height: 17px; border-radius: 4px; flex: none; }
@@ -378,8 +378,8 @@ const settings = `
       <div style="padding-top:14px">
         <div style="font-size:13px;color:#46586E">卡片样式</div>
         <div class="chips">
-          <div class="chip on">胶囊气泡</div>
-          <div class="chip off">通知卡片</div>
+          <div class="chip on">圆角轮廓</div>
+          <div class="chip off">强调条</div>
           <div class="chip off">极简文字</div>
         </div>
         <div style="font-size:13px;color:#46586E;padding-top:14px">卡片主题</div>
@@ -389,8 +389,11 @@ const settings = `
           <div class="chip off">跟随系统</div>
         </div>
         <div class="slider">
-          <div class="top"><div class="name">卡片透明度</div><div class="val">92%</div></div>
-          <div class="track"><div class="fill" style="width:92%"></div><div class="knob" style="left:92%"></div></div>
+          <div class="top"><div class="name">轮廓透明度</div><div class="val">0%</div></div>
+          <div class="track"><div class="fill" style="width:0"></div><div class="knob" style="left:0"></div></div>
+        </div>
+        <div style="font-size:11px;color:#8494A8;line-height:1.3;padding-bottom:2px">
+          卡片底色始终透明，不遮挡下层应用
         </div>
       </div>
     </div>

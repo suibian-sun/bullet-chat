@@ -506,13 +506,17 @@ class OverlayService : Service() {
                     detachOverlay()
                     return@collect
                 }
-                if (danmakuView == null) {
+                val view = danmakuView
+                if (view == null) {
                     attachOverlay()
                     lastOverlayKey = overlayKey(value)
                     return@collect
                 }
-                // 只有真正影响悬浮层的字段变化才重建窗口：
-                // 打字改关键词、开关安静时段等都会触发设置流，但没必要每敲一下都重排窗口
+                // 透明度、卡片样式、主题、图标都是纯绘制属性：直接套用即可，
+                // 不需要重建窗口。旧实现把它们算进 key，改一下透明度也会触发重排。
+                view.config = value.toConfig()
+                // 只有真正影响窗口几何的字段变化才重排窗口：
+                // 打字改关键词、开关安静时段等都会触发设置流，但没必要每敲一下都重排
                 val key = overlayKey(value)
                 if (key == lastOverlayKey) return@collect
                 lastOverlayKey = key
@@ -522,16 +526,11 @@ class OverlayService : Service() {
         }
     }
 
-    /** 影响悬浮层几何 / 绘制的字段签名。 */
+    /** 影响窗口几何的字段签名；透明度、卡片样式等纯绘制属性不在此列。 */
     private fun overlayKey(value: AppSettings): String = buildString {
         append(value.fontSp).append('|')
         append(value.laneCount).append('|')
         append(value.positionPercent).append('|')
-        append(value.alphaPercent).append('|')
-        append(value.cardAlphaPercent).append('|')
-        append(value.cardStyle).append('|')
-        append(value.cardTheme).append('|')
-        append(value.showAppIcon).append('|')
         append(value.clickToOpen).append('|')
         append(value.displayOrientation)
     }

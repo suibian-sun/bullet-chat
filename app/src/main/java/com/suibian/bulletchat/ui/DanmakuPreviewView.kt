@@ -30,7 +30,8 @@ class DanmakuPreviewView @JvmOverloads constructor(
             invalidate()
         }
 
-    var cardAlphaPercent: Int = 92
+    /** 轮廓透明度：只影响描边与强调条，卡片底色始终透明。 */
+    var cardAlphaPercent: Int = 0
         set(value) {
             field = value.coerceIn(0, 100)
             invalidate()
@@ -63,8 +64,6 @@ class DanmakuPreviewView @JvmOverloads constructor(
     )
 
     private val backdropPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1f * density
@@ -157,45 +156,23 @@ class DanmakuPreviewView @JvmOverloads constructor(
             CardStyle.MINIMAL -> 0f
         }
 
-        val fillAlpha = (cardAlphaPercent / 100f * 255f).toInt()
+        val outlineAlpha = (cardAlphaPercent / 100f * 255f).toInt()
         val textAlpha = (textAlphaPercent / 100f * 255f).toInt()
 
-        if (style != CardStyle.MINIMAL) {
-            if (fillAlpha > 60) {
-                shadowPaint.color = if (dark) {
-                    Color.argb((fillAlpha * 0.32f).toInt(), 0, 0, 0)
-                } else {
-                    Color.argb((fillAlpha * 0.10f).toInt(), 15, 40, 80)
-                }
-                canvas.drawRoundRect(
-                    rect.left,
-                    rect.top + 1.5f * density,
-                    rect.right,
-                    rect.bottom + 1.5f * density,
-                    radius,
-                    radius,
-                    shadowPaint,
-                )
-            }
-            cardPaint.color = if (dark) {
-                Color.argb(fillAlpha, 20, 26, 38)
-            } else {
-                Color.argb(fillAlpha, 255, 255, 255)
-            }
-            canvas.drawRoundRect(rect, radius, radius, cardPaint)
-
+        // 与 DanmakuView 一致：卡片底色永远是透明的，只画可选轮廓与强调条
+        if (style != CardStyle.MINIMAL && outlineAlpha > 0) {
             borderPaint.color = if (dark) {
-                Color.argb((fillAlpha * 0.22f).toInt(), 255, 255, 255)
+                Color.argb((outlineAlpha * 0.30f).toInt(), 255, 255, 255)
             } else {
-                Color.argb((fillAlpha * 0.22f).toInt(), 30, 64, 120)
+                Color.argb((outlineAlpha * 0.30f).toInt(), 30, 64, 120)
             }
             canvas.drawRoundRect(rect, radius, radius, borderPaint)
 
             if (style == CardStyle.CARD) {
                 accentPaint.color = if (dark) {
-                    Color.argb(fillAlpha, 96, 150, 255)
+                    Color.argb(outlineAlpha, 96, 150, 255)
                 } else {
-                    Color.argb(fillAlpha, 37, 99, 235)
+                    Color.argb(outlineAlpha, 37, 99, 235)
                 }
                 val inset = 6f * density
                 barRect.set(
@@ -212,6 +189,15 @@ class DanmakuPreviewView @JvmOverloads constructor(
         if (showIcon) {
             val iconTop = rect.top + (height - iconSize) / 2f
             iconRect.set(contentX, iconTop, contentX + iconSize, iconTop + iconSize)
+            // 没有卡片底色，图标下方垫一层淡底，保证在任何画面上都能看清
+            iconPaint.shader = null
+            iconPaint.color = if (dark) {
+                Color.argb((textAlpha * 0.55f).toInt(), 0, 0, 0)
+            } else {
+                Color.argb((textAlpha * 0.88f).toInt(), 255, 255, 255)
+            }
+            canvas.drawRoundRect(iconRect, 5f * density, 5f * density, iconPaint)
+
             iconPaint.shader = LinearGradient(
                 iconRect.left, iconRect.top, iconRect.right, iconRect.bottom,
                 intArrayOf(0xFF4ECB71.toInt(), 0xFF22A45D.toInt()),
@@ -224,10 +210,9 @@ class DanmakuPreviewView @JvmOverloads constructor(
 
         val baseline = rect.top + padV - metrics.ascent
         textPaint.alpha = textAlpha
-        if (style == CardStyle.MINIMAL) {
-            haloPaint.alpha = textAlpha
-            canvas.drawText(sample, contentX, baseline, haloPaint)
-        }
+        // 透明背景：所有样式都先画描边，保证文字在任意画面上都有对比度
+        haloPaint.alpha = textAlpha
+        canvas.drawText(sample, contentX, baseline, haloPaint)
         canvas.drawText(sample, contentX, baseline, textPaint)
     }
 }

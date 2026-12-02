@@ -33,11 +33,11 @@ enum class ContentMode(val label: String) {
     TITLE_ONLY("仅标题"),
 }
 
-/** 弹幕卡片外观。 */
+/** 弹幕卡片外观。三种样式都使用透明背景，不会遮挡下层应用。 */
 enum class CardStyle(val label: String, val desc: String) {
-    BUBBLE("胶囊气泡", "全圆角 + 轻投影，最接近聊天气泡"),
-    CARD("通知卡片", "左侧蓝色强调条，接近系统通知"),
-    MINIMAL("极简文字", "无底色，仅文字描边，最不遮挡画面"),
+    BUBBLE("胶囊轮廓", "圆角轮廓 + 文字描边，最接近聊天气泡"),
+    CARD("强调条", "左侧蓝色强调条，接近系统通知"),
+    MINIMAL("极简文字", "只保留文字描边，最不遮挡画面"),
 }
 
 /** 关键词策略：过滤含关键词的消息，或只显示含关键词的消息。 */
@@ -82,7 +82,11 @@ data class AppSettings(
     val filterMode: FilterMode = FilterMode.OFF,
     val filterPackages: Set<String> = emptySet(),
     val cardStyle: CardStyle = CardStyle.BUBBLE,
-    val cardAlphaPercent: Int = 92,
+    /**
+     * 轮廓透明度：只影响卡片描边与左侧强调条，卡片底色始终保持透明。
+     * 默认 0，即纯文字叠加在应用画面上，不遮挡任何内容。
+     */
+    val cardAlphaPercent: Int = 0,
     val cardTheme: CardTheme = CardTheme.LIGHT,
     val contentMode: ContentMode = ContentMode.TITLE_AND_TEXT,
     val quietEnabled: Boolean = false,

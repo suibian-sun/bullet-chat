@@ -234,7 +234,14 @@ class BulletNotificationListener : NotificationListenerService() {
             ?.takeIf { it.isNotBlank() }
             .orEmpty()
 
+        // InboxStyle（多条消息折叠成多行）常见于群聊；最后一行通常是最新一条，
+        // 且有时比 EXTRA_TEXT 更完整（EXTRA_TEXT 会被系统截到约 1024 字符）
+        val inboxLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.mapNotNull { it?.toString()?.cleanWhitespace()?.takeIf { line -> line.isNotBlank() } }
+            .orEmpty()
+
         var text = if (bigText.length > shortText.length) bigText else shortText
+        inboxLines.lastOrNull()?.let { if (it.length > text.length) text = it }
 
         val lastMessage = runCatching {
             NotificationCompat.MessagingStyle

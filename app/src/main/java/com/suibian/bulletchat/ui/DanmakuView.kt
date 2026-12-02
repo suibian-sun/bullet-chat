@@ -22,13 +22,13 @@ import com.suibian.bulletchat.data.CardStyle
 import com.suibian.bulletchat.model.DanmakuMessage
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.random.Random
 
 /**
  * 轻量弹幕视图（单行模式）：
  * - 每条消息只占一行，不换行；文本超过屏幕宽度时按完整宽度绘制，靠滚动逐字露出
- * - 三种卡片外观：胶囊气泡 / 通知卡片 / 极简文字
- * - 卡片透明度与文字透明度分开控制
+ * - 三种卡片外观：圆角轮廓 / 强调条 / 极简文字，卡片底色始终透明
+ * - 轮廓透明度与文字透明度分开控制
+ * - 长消息与短消息使用同一像素速度，长度只影响占用轨道的时长
  * - 尺寸变化（横竖屏切换）时保留在屏弹幕并按比例重排，不丢消息也不闪屏
  * - 空闲自动停帧；长按可复制弹幕内容
  */
@@ -45,8 +45,9 @@ class DanmakuView @JvmOverloads constructor(
         val showAppIcon: Boolean = true,
         val clickable: Boolean = false,
         val cardStyle: CardStyle = CardStyle.BUBBLE,
-        val cardAlphaPercent: Int = 92,
-        /** true 使用深色卡片（深色底 + 浅色文字），适配深色应用与视频。 */
+        /** 轮廓透明度：仅影响描边与强调条，底色恒为透明。 */
+        val cardAlphaPercent: Int = 0,
+        /** true 使用深色卡片（深色描边 + 浅色文字），适配深色应用与视频。 */
         val cardDark: Boolean = false,
     )
 
@@ -101,7 +102,6 @@ class DanmakuView @JvmOverloads constructor(
     )
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val accentBarPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -133,7 +133,7 @@ class DanmakuView @JvmOverloads constructor(
 
     private var laneHeight = 1f
     private var alpha = 255
-    private var cardAlpha = 235
+    private var cardAlpha = 0
     private var attached = false
     private var paused = false
     private var running = false
@@ -231,6 +231,8 @@ class DanmakuView @JvmOverloads constructor(
         laneLast.clear()
         pressedItem = null
         handler.removeCallbacks(longPressAction)
+        handler.removeCallbacks(readyFallback)
+        readyAction = null
         invalidate()
     }
 
@@ -250,13 +252,12 @@ class DanmakuView @JvmOverloads constructor(
         val itemHeight = max(textHeight, iconSize) + padV * 2
         val itemWidth = padH * 2 + iconSize + iconGap + textWidth
 
-        // 以「穿越屏幕所需时长」为基准：竖屏、横屏、超长文本的观感一致，
-        // 横屏时不会因为移动距离变长而长期占用轨道、把后续消息挤掉。
+        // 统一像素速度：长消息与短消息以完全相同的速度穿过屏幕。
+        // 旧实现按「通过时间固定」换算，文字越长速度越快，长消息会像被快进一样刷过去；
+        // 现在改为固定 px/s，长度只影响占用轨道的时间，不影响滚动速度。
+        // 极端长文本（超过一百多字）额外允许加速，避免一条消息霸屏好几分钟。
         val screenWidth = width.coerceAtLeast(1).toFloat()
-        val speedFactor = config.speedPercent.coerceIn(30, 300) / 100f
-        val overflow = (itemWidth / screenWidth - 1f).coerceIn(0f, 2.5f)
-        val seconds = (7.4f / speedFactor) * (1f + overflow * 0.10f)
-        val speed = (screenWidth + itemWidth) / seconds * (0.96f + Random.nextFloat() * 0.08f)
+        val speed = speedFor(itemWidth, screenWidth)
 
         return Item(
             message = message,
@@ -272,14 +273,27 @@ class DanmakuView @JvmOverloads constructor(
     }
 
     private fun enqueue(item: Item) {
+        // 长期息屏或极端刷屏时限制在屏条数，避免列表无上限增长
+        while (items.size >= MAX_ON_SCREEN) {
+            val oldest = items.firstOrNull() ?: break
+            removeItem(oldest)
+        }
         if (assignLane(item)) {
             items.add(item)
         } else {
-            if (waiting.size >= 24) waiting.removeAt(0)
+            if (waiting.size >= MAX_WAITING) waiting.removeAt(0)
             waiting.add(item)
         }
         startLoop()
         invalidate()
+    }
+
+    /** 固定像素速度：与文本长度无关，长消息与短消息走完全一样快。 */
+    private fun speedFor(itemWidth: Float, screenWidth: Float): Float {
+        val factor = config.speedPercent.coerceIn(30, 300) / 100f
+        val base = screenWidth / BASE_PASS_SECONDS * factor
+        val slowestAllowed = (screenWidth + itemWidth) / MAX_PASS_SECONDS * factor
+        return max(base, slowestAllowed)
     }
 
     private fun laneCount(): Int = config.laneCount.coerceIn(1, 8)
@@ -335,9 +349,11 @@ class DanmakuView @JvmOverloads constructor(
             }
         }
 
-        // 排队超过 6 秒仍未上轨的消息已过时，直接丢弃，不延后补发
+        // 排队超过 20 秒仍未上轨的消息已过时，直接丢弃，不延后补发。
+        // 旧值是 6 秒：一条长消息占住轨道时，后面的短消息会被成批丢掉，
+        // 表现为「发了消息但什么都没看到」，这里放宽到 20 秒。
         val now = SystemClock.elapsedRealtime()
-        waiting.removeAll { now - it.bornAt > 6_000L }
+        waiting.removeAll { now - it.bornAt > 20_000L }
 
         var moved = 0
         while (waiting.isNotEmpty() && moved < 3) {
@@ -362,6 +378,8 @@ class DanmakuView @JvmOverloads constructor(
                 item.x = (item.x * ratio).coerceAtLeast(-item.width)
                 item.lane = item.lane.coerceIn(0, total - 1)
                 item.top = item.lane * newLane + (newLane - item.height) / 2f
+                // 速度按新屏宽重算，否则横屏下会明显变慢 / 竖屏下变快
+                item.speed = speedFor(item.width, w.toFloat().coerceAtLeast(1f))
                 laneLast[item.lane] = item
             }
         }
@@ -392,48 +410,23 @@ class DanmakuView @JvmOverloads constructor(
                 CardStyle.MINIMAL -> 0f
             }
 
-            if (style != CardStyle.MINIMAL) {
-                val fillAlpha = (cardAlpha * item.appear).toInt().coerceIn(0, 255)
-
-                // 轻投影：卡片放在任意应用上都需要一点边界感
-                if (fillAlpha > 60) {
-                    shadowPaint.color = if (config.cardDark) {
-                        Color.argb((itemAlpha * 0.28f).toInt(), 0, 0, 0)
-                    } else {
-                        Color.argb((itemAlpha * 0.10f).toInt(), 15, 40, 80)
-                    }
-                    canvas.drawRoundRect(
-                        rect.left,
-                        rect.top + 1.5f * density,
-                        rect.right,
-                        rect.bottom + 1.5f * density,
-                        radius,
-                        radius,
-                        shadowPaint,
-                    )
-                }
-
-                bgPaint.color = if (config.cardDark) {
-                    Color.argb(fillAlpha, 20, 26, 38)
-                } else {
-                    Color.argb(fillAlpha, 255, 255, 255)
-                }
-                canvas.drawRoundRect(rect, radius, radius, bgPaint)
-
-                // 描边与强调条跟着卡片透明度走：0% 时整张卡片应完全消失
+            // 所有样式的卡片底色一律不绘制：弹幕始终是透明背景，
+            // 只保留可选描边 / 强调条，避免白色卡片挡住下层应用的内容。
+            val outlineAlpha = (cardAlpha * item.appear).toInt().coerceIn(0, 255)
+            if (style != CardStyle.MINIMAL && outlineAlpha > 0) {
                 borderPaint.color = if (config.cardDark) {
-                    Color.argb((fillAlpha * 0.22f).toInt(), 255, 255, 255)
+                    Color.argb((outlineAlpha * 0.30f).toInt(), 255, 255, 255)
                 } else {
-                    Color.argb((fillAlpha * 0.22f).toInt(), 30, 64, 120)
+                    Color.argb((outlineAlpha * 0.30f).toInt(), 30, 64, 120)
                 }
                 canvas.drawRoundRect(rect, radius, radius, borderPaint)
 
                 if (style == CardStyle.CARD) {
                     // 左侧强调条，接近系统通知的视觉语言
                     accentBarPaint.color = if (config.cardDark) {
-                        Color.argb(fillAlpha, 96, 150, 255)
+                        Color.argb(outlineAlpha, 96, 150, 255)
                     } else {
-                        Color.argb(fillAlpha, 37, 99, 235)
+                        Color.argb(outlineAlpha, 37, 99, 235)
                     }
                     val inset = 6f * density
                     innerRect.set(
@@ -444,7 +437,6 @@ class DanmakuView @JvmOverloads constructor(
                     )
                     canvas.drawRoundRect(innerRect, 2f * density, 2f * density, accentBarPaint)
                 }
-
             }
 
             if (item.pressed) {
@@ -461,15 +453,13 @@ class DanmakuView @JvmOverloads constructor(
             if (icon != null) {
                 val iconTop = item.top + (item.height - item.iconSize) / 2f
                 iconRect.set(contentX, iconTop, contentX + item.iconSize, iconTop + item.iconSize)
-                if (style == CardStyle.MINIMAL) {
-                    // 极简模式没有卡片底色，给图标垫一层底色，避免与背景混在一起
-                    bgPaint.color = if (config.cardDark) {
-                        Color.argb((itemAlpha * 0.55f).toInt(), 0, 0, 0)
-                    } else {
-                        Color.argb((itemAlpha * 0.86f).toInt(), 255, 255, 255)
-                    }
-                    canvas.drawRoundRect(iconRect, 5f * density, 5f * density, bgPaint)
+                // 没有卡片底色，给图标垫一层淡底，避免图标与下方画面混在一起
+                bgPaint.color = if (config.cardDark) {
+                    Color.argb((itemAlpha * 0.55f).toInt(), 0, 0, 0)
+                } else {
+                    Color.argb((itemAlpha * 0.88f).toInt(), 255, 255, 255)
                 }
+                canvas.drawRoundRect(iconRect, 5f * density, 5f * density, bgPaint)
                 iconPaint.alpha = itemAlpha
                 canvas.drawBitmap(icon, null, iconRect, iconPaint)
                 contentX += item.iconSize + item.iconGap
@@ -477,12 +467,32 @@ class DanmakuView @JvmOverloads constructor(
 
             val baseline = item.top + item.baselineOffset
             textPaint.alpha = itemAlpha
-            if (style == CardStyle.MINIMAL) {
-                // 无底色时用白色描边保证在深色 / 浅色应用上都可读
-                haloPaint.alpha = itemAlpha
-                canvas.drawText(item.text, contentX, baseline, haloPaint)
-            }
-            canvas.drawText(item.text, contentX, baseline, textPaint)
+            // 透明背景下文字必须自带对比度：所有样式都先画一层描边
+            haloPaint.alpha = itemAlpha
+            drawSegmented(canvas, item.text, contentX, baseline, haloPaint)
+            drawSegmented(canvas, item.text, contentX, baseline, textPaint)
+        }
+    }
+
+    /**
+     * 分段绘制文本。
+     *
+     * 硬件加速下单次 drawText 的长字符串会被转成一张纹理，超过 GPU 纹理上限
+     * （常见 4096px）时会被整段截断——这正是「超长消息不显示」的根因。
+     * 按固定字符数切段后逐段绘制，既不会触发上限，也不会丢掉任何文字。
+     */
+    private fun drawSegmented(canvas: Canvas, text: String, x: Float, baseline: Float, paint: Paint) {
+        if (text.isEmpty()) return
+        var start = 0
+        var cursor = x
+        while (start < text.length) {
+            var end = min(start + SEGMENT_CHARS, text.length)
+            // 不要从代理对中间切开，否则后半句会变成乱码
+            if (end < text.length && Character.isLowSurrogate(text[end])) end--
+            if (end <= start) end = min(start + 1, text.length)
+            canvas.drawText(text, start, end, cursor, baseline, paint)
+            cursor += paint.measureText(text, start, end)
+            start = end
         }
     }
 
@@ -620,5 +630,22 @@ class DanmakuView @JvmOverloads constructor(
         handler.removeCallbacks(longPressAction)
         onReadyChanged?.invoke(false)
         super.onDetachedFromWindow()
+    }
+
+    private companion object {
+        /** 100% 速度下走完一屏的基准秒数（短消息与长消息共用同一速度）。 */
+        const val BASE_PASS_SECONDS = 6.4f
+
+        /** 单条消息最长通过时间；只有极端长文本才会超过这个时长并被适度加速。 */
+        const val MAX_PASS_SECONDS = 28f
+
+        /** 在屏弹幕上限，防止极端刷屏 / 长时间息屏导致列表无上限增长。 */
+        const val MAX_ON_SCREEN = 80
+
+        /** 等待上轨的队列上限。 */
+        const val MAX_WAITING = 48
+
+        /** 单次 drawText 的字符数，避免超长文本触发 GPU 纹理上限被截断。 */
+        const val SEGMENT_CHARS = 24
     }
 }
