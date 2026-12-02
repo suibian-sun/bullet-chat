@@ -4,6 +4,8 @@ import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
@@ -17,10 +19,14 @@ import com.suibian.bulletchat.data.SettingsStore
 import com.suibian.bulletchat.data.StatsStore
 import com.suibian.bulletchat.model.DanmakuMessage
 import com.suibian.bulletchat.util.AppIconLoader
+import java.util.concurrent.Executors
 
 /**
  * 监听系统通知，把微信 / QQ（以及可选的其他应用）的新消息转成弹幕。
  * 不对通知做任何回复或修改，只读取标题与正文。
+ *
+ * onNotificationPosted 是主线程回调：解析、取图标、写统计都放在单线程队列里，
+ * 否则冷启动的第一条消息会因解码图标卡住主线程，表现为「有时要等很久才出弹幕」。
  */
 class BulletNotificationListener : NotificationListenerService() {
 
@@ -36,6 +42,7 @@ class BulletNotificationListener : NotificationListenerService() {
         SettingsStore.init(this)
         StatsStore.init(this)
         HistoryStore.init(this)
+        RuntimeState.onListenerConnected()
         // 部分 ROM 在勿扰 / 省电时回收前台服务，这里用常驻的通知监听把弹幕服务拉回来
         if (SettingsStore.settings.value.enabled && !OverlayService.isRunning) {
             Log.w(TAG, "弹幕服务未运行，尝试恢复")
@@ -45,12 +52,36 @@ class BulletNotificationListener : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        RuntimeState.onListenerDisconnected()
+        // 系统会解绑（更新应用、省电策略、权限页切换）。requestRebind 不保证一次成功，
+        // 这里按 2s / 6s / 15s 重试三次，避免监听彻底失联后再也收不到消息。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            runCatching {
-                requestRebind(ComponentName(this, BulletNotificationListener::class.java))
+            REBIND_DELAYS.forEach { delay ->
+                rebindHandler.postDelayed({ requestRebindQuietly() }, delay)
             }
         }
     }
+
+    override fun onDestroy() {
+        rebindHandler.removeCallbacksAndMessages(null)
+        worker.shutdownNow()
+        RuntimeState.onListenerDisconnected()
+        super.onDestroy()
+    }
+
+    private fun requestRebindQuietly() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        runCatching {
+            requestRebind(ComponentName(this, BulletNotificationListener::class.java))
+        }
+    }
+
+    /** 单线程队列：保证消息处理与投递顺序一致，且不占用主线程。 */
+    private val worker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "bullet-notify").apply { isDaemon = true }
+    }
+
+    private val rebindHandler = Handler(Looper.getMainLooper())
 
     private val recent = LinkedHashMap<String, Long>()
     private val labelCache = HashMap<String, String>()
@@ -60,10 +91,13 @@ class BulletNotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?, rankingMap: RankingMap?) {
         val notification = sbn?.notification ?: return
-        try {
-            handle(sbn, notification)
-        } catch (t: Throwable) {
-            Log.w(TAG, "处理通知失败", t)
+        RuntimeState.onNotificationSeen()
+        worker.execute {
+            try {
+                handle(sbn, notification)
+            } catch (t: Throwable) {
+                Log.w(TAG, "处理通知失败", t)
+            }
         }
     }
 
@@ -131,7 +165,7 @@ class BulletNotificationListener : NotificationListenerService() {
             contentIntent = notification.contentIntent,
         )
 
-        // 服务被回收时先拉起，本条消息立即投递；投不出去就丢弃，不做延迟补发
+        // 服务被回收时先拉起，本条消息立即投递（DanmakuBus 内部会短暂重试等待窗口就绪）
         val delivered = DanmakuBus.emit(message)
         if (delivered) {
             // 只有真正交给悬浮层才计数，避免服务未就绪时把统计刷高
@@ -148,7 +182,10 @@ class BulletNotificationListener : NotificationListenerService() {
         } else {
             // 没有可用悬浮层：拉起服务（已运行时会尝试补挂），本条不补发
             Log.d(TAG, "悬浮层未就绪，本条消息未投递：$title")
-            OverlayService.start(this)
+            RuntimeState.note("收到消息时悬浮层未就绪，正在恢复")
+            if (!OverlayService.start(this)) {
+                Log.w(TAG, "后台拉起弹幕服务失败，等待看门狗重试")
+            }
         }
     }
 
@@ -228,22 +265,24 @@ class BulletNotificationListener : NotificationListenerService() {
     }
 
     /**
-     * 去重：
-     * - 同一条通知（key + postTime 相同）5 秒内重复回调，直接忽略
-     * - 内容完全相同且间隔极短（< 900ms）视为重复
+     * 去重：只挡「同一条通知被系统重复回调」。
      *
-     * 之前只用「包名 + 内容」做 2.5 秒去重，会把「好的」「在吗」这类
-     * 短时间内重复出现的正常消息误杀，这里按通知身份区分。
+     * 早期版本按 `key + postTime` 做 5 秒去重，但微信 / QQ 在同一个会话里
+     * 连续来消息时会复用同一条通知（key 与 postTime 都不变），
+     * 结果 5 秒内的后续消息被整段吞掉——表现为「有时只弹第一条」。
+     * 现在只保留很短的内容级窗口，宁可偶尔重复一次，也不漏消息。
      */
     private fun isDuplicate(sbn: StatusBarNotification, title: String, text: String): Boolean {
         val now = SystemClock.elapsedRealtime()
         val notificationKey = "n|${sbn.key}|${sbn.postTime}"
         val contentKey = "c|${sbn.packageName}|$title|$text"
 
+        // 同一条通知在 800ms 内被重复回调（系统重发 / 应用刷新），忽略
         val lastSameNotification = recent[notificationKey]
-        if (lastSameNotification != null && now - lastSameNotification < 5_000L) return true
+        if (lastSameNotification != null && now - lastSameNotification < 800L) return true
+        // 完全相同的内容 600ms 内再次出现，视为重复回调
         val lastSameContent = recent[contentKey]
-        if (lastSameContent != null && now - lastSameContent < 900L) return true
+        if (lastSameContent != null && now - lastSameContent < 600L) return true
 
         recent[notificationKey] = now
         recent[contentKey] = now
@@ -284,6 +323,29 @@ class BulletNotificationListener : NotificationListenerService() {
 
     companion object {
         private const val TAG = "BulletListener"
+
+        /** 监听被系统解绑后的重连时机（毫秒）。 */
+        private val REBIND_DELAYS = longArrayOf(2_000L, 6_000L, 15_000L)
+
+        @Volatile
+        private var lastRebindRequestAt = 0L
+
+        /**
+         * 主动请求系统重新绑定通知监听。
+         * 用于「已授权但监听实际断开」的场景，10 秒内最多请求一次。
+         */
+        fun requestRebindNow(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+            if (RuntimeState.listenerConnected) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastRebindRequestAt < 10_000L) return
+            lastRebindRequestAt = now
+            runCatching {
+                NotificationListenerService.requestRebind(
+                    ComponentName(context, BulletNotificationListener::class.java),
+                )
+            }
+        }
 
         /** 各类 ROM / 应用常见的「汇总」文案；均为整句匹配，避免误杀正常消息。 */
         private val SUMMARY_PATTERNS = listOf(

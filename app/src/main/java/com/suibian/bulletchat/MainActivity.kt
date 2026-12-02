@@ -18,9 +18,12 @@ import com.suibian.bulletchat.data.FilterMode
 import com.suibian.bulletchat.data.HistoryStore
 import com.suibian.bulletchat.data.SettingsStore
 import com.suibian.bulletchat.data.StatsStore
+import com.suibian.bulletchat.service.BulletNotificationListener
 import com.suibian.bulletchat.service.OverlayService
 import com.suibian.bulletchat.service.QuickTileService
+import com.suibian.bulletchat.service.RuntimeState
 import com.suibian.bulletchat.ui.AuroraDrawable
+import com.suibian.bulletchat.ui.HealthDialog
 import com.suibian.bulletchat.ui.applyLightSystemBars
 import com.suibian.bulletchat.ui.HomePage
 import com.suibian.bulletchat.ui.LaunchPage
@@ -78,6 +81,7 @@ class MainActivity : Activity() {
             onOpenFilterPicker = { mode -> openFilterPicker(mode) },
             onOpenChangelog = { startActivity(Intent(this, ChangelogActivity::class.java)) },
             onOpenHistory = { startActivity(Intent(this, HistoryActivity::class.java)) },
+            onOpenHealth = { showHealth() },
             onCheckUpdate = { checkUpdate(manual = true) },
             onOpenPermission = { openPermission(it) },
             onSendTest = { sendTestDanmaku() },
@@ -124,12 +128,68 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        healIfNeeded()
         refreshAll()
         if (SettingsStore.settings.value.enabled) OverlayService.refreshChannel(this)
         if (current == 0) home.onVisible()
         if (UpdateChecker.shouldAutoCheck()) {
             checkUpdate(manual = false)
         }
+    }
+
+    /**
+     * 回到前台时对齐「设置里的开关」与「实际运行状态」。
+     *
+     * 服务被系统冻结 / 监听被解绑时，界面仍显示「已开启」，用户会以为功能开着
+     * 却收不到弹幕——这是最容易被误判成「偶发失效」的情况。
+     */
+    private fun healIfNeeded() {
+        if (!SettingsStore.settings.value.enabled) return
+        if (!Permissions.canDrawOverlays(this)) return
+
+        if (!OverlayService.isRunning) {
+            if (OverlayService.start(this)) {
+                toast("弹幕服务已自动恢复")
+                // 服务拉起是异步的，稍后再刷一次状态，避免页面一直停在「恢复中」
+                window.decorView.postDelayed({ refreshAll() }, 1_200L)
+            }
+        } else if (!RuntimeState.overlayReady) {
+            OverlayService.requestOverlayCheck(this)
+        }
+
+        if (Permissions.hasNotificationAccess(this) && !RuntimeState.listenerConnected) {
+            BulletNotificationListener.requestRebindNow(this)
+        }
+    }
+
+    private fun showHealth() {
+        HealthDialog(this) { index ->
+            when (index) {
+                0 -> Permissions.openNotificationAccess(this)
+                1 -> Permissions.openOverlaySettings(this)
+                2 -> {
+                    if (!SettingsStore.settings.value.enabled) {
+                        toast("请先在启动页开启弹幕")
+                    } else if (OverlayService.start(this)) {
+                        toast("正在启动弹幕服务")
+                    } else {
+                        toast("启动失败，请检查系统后台限制")
+                    }
+                }
+                3 -> {
+                    SettingsStore.update({ it.copy(enabled = true) })
+                    OverlayService.requestOverlayCheck(this)
+                    toast("正在重新挂载悬浮层")
+                }
+                4 -> {
+                    BulletNotificationListener.requestRebindNow(this)
+                    toast("正在重新绑定通知监听")
+                }
+                5 -> Permissions.openDndAccess(this)
+                6 -> Permissions.requestBatteryExemption(this)
+            }
+            window.decorView.postDelayed({ refreshAll() }, 600L)
+        }.show()
     }
 
     override fun onPause() {

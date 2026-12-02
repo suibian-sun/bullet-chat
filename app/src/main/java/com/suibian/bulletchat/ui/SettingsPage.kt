@@ -44,6 +44,7 @@ class SettingsPage(
     private val onOpenFilterPicker: (FilterMode) -> Unit,
     private val onOpenChangelog: () -> Unit,
     private val onOpenHistory: () -> Unit,
+    private val onOpenHealth: () -> Unit,
     private val onCheckUpdate: () -> Unit,
     private val onOpenPermission: (Int) -> Unit,
     private val onSendTest: () -> Unit,
@@ -694,6 +695,23 @@ class SettingsPage(
         )
         card.addView(activity.divider())
 
+        val healthTrailing = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        healthTrailing.addView(activity.textView("自检", 12f, Palette.ACCENT, true))
+        healthTrailing.addView(chevron())
+        card.addView(
+            activity.settingRow(
+                "运行自检",
+                "逐项检查权限、监听、服务与悬浮层，异常可直接修复",
+                healthTrailing,
+            ) {
+                onOpenHealth()
+            },
+        )
+        card.addView(activity.divider())
+
         val clearTrailing = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -943,7 +961,7 @@ class SettingsPage(
     private fun filterHint(settings: AppSettings): String = when (settings.filterMode) {
         FilterMode.OFF -> "当前不再额外筛选，来源应用的所有消息都会显示。"
         FilterMode.WHITELIST -> if (settings.filterPackages.isEmpty()) {
-            "白名单为空，暂时不会显示任何弹幕。点击上方「名单应用」勾选要放行的应用。"
+            "白名单为空，暂时按「通知来源」显示。点击「名单应用」勾选后可只放行指定应用。"
         } else {
             "白名单优先于「通知来源」：只显示名单内的应用，当前 ${settings.filterPackages.size} 个。"
         }

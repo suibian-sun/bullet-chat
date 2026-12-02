@@ -21,6 +21,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
@@ -28,6 +29,7 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.suibian.bulletchat.MainActivity
@@ -61,6 +63,7 @@ class OverlayService : Service() {
         private const val KEY_BYPASS = "channel_bypass_dnd"
         private const val FALLBACK_CHANNEL = "bullet_chat_service_fallback"
         private const val NOTIFICATION_ID = 1001
+        private const val WATCHDOG_INTERVAL_MS = 20_000L
 
         @Volatile
         var isRunning: Boolean = false
@@ -96,6 +99,23 @@ class OverlayService : Service() {
             }
         }
 
+        /**
+         * 让服务把悬浮层重新挂一遍；服务未运行时会拉起服务。
+         * 用于权限变化、屏幕解锁、界面回到前台等需要自愈的时机。
+         */
+        fun requestOverlayCheck(context: Context) {
+            if (!isRunning) {
+                start(context)
+                return
+            }
+            val intent = Intent(context, OverlayService::class.java).setAction(ACTION_START)
+            try {
+                context.startService(intent)
+            } catch (_: Throwable) {
+                // 后台启动服务被限制时忽略，交给看门狗重试
+            }
+        }
+
         /** 权限变化后重建渠道；服务未运行时不做任何事，避免把服务拉起来。 */
         fun refreshChannel(context: Context) {
             if (!isRunning) return
@@ -121,11 +141,45 @@ class OverlayService : Service() {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 1f, resources.displayMetrics)
     }
 
+    /** 挂载失败后的退避时长；成功挂载后清零。 */
+    private var attachBackoffMs = 0L
+    private var lastAttachAttemptAt = 0L
+    private var lastNotifiedReady: Boolean? = null
+    private val maxAttachBackoffMs = 20_000L
+
+    /**
+     * 看门狗：每 20 秒核对一次实际运行情况。
+     *
+     * 系统的前台服务在国产 ROM 上仍可能被「悄悄」摘掉悬浮窗（切换分辨率、
+     * 字体大小、多窗口、权限被临时撤销再恢复等），而服务进程还活着。
+     * 没有这个循环时，服务会一直显示「已开启」却再也不出弹幕。
+     */
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (!SettingsStore.settings.value.enabled) {
+                handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+                return
+            }
+            try {
+                checkHealth()
+            } catch (t: Throwable) {
+                Log.w(TAG, "看门狗检查异常", t)
+            }
+            handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> danmakuView?.pauseRendering()
-                Intent.ACTION_SCREEN_ON -> danmakuView?.resumeRendering()
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT,
+                Intent.ACTION_DREAMING_STOPPED,
+                -> {
+                    danmakuView?.ensureRendering()
+                    ensureOverlay()
+                }
             }
         }
     }
@@ -148,6 +202,7 @@ class OverlayService : Service() {
         if (settings.enabled && isOrientationAllowed(settings)) {
             attachOverlay()
         }
+        handler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -156,16 +211,14 @@ class OverlayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        settings = SettingsStore.settings.value
         when (intent?.action) {
             ACTION_STOP -> {
                 SettingsStore.update({ it.copy(enabled = false) })
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_START -> {
-                // 服务在跑但悬浮层没挂上（例如权限刚恢复）：补挂一次
-                if (danmakuView == null && settings.enabled) attachOverlay()
-            }
+            ACTION_START -> ensureOverlay()
             ACTION_TEST -> sendTestDanmaku()
             ACTION_REFRESH -> {
                 createNotificationChannel()
@@ -173,6 +226,17 @@ class OverlayService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    /**
+     * 系统在最近任务里把应用划掉时，部分 ROM 会顺带停掉服务。
+     * 用户并没有关闭弹幕，这里主动拉回来。
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (!SettingsStore.settings.value.enabled) return
+        Log.w(TAG, "任务被移除，尝试保持弹幕服务")
+        handler.postDelayed({ if (!isRunning) start(this) }, 800L)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -199,9 +263,9 @@ class OverlayService : Service() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            // 只清缓存，不动正在显示的弹幕：清空会让用户看到消息凭空消失
             AppIconLoader.clear()
-            danmakuView?.clearAll()
-            Log.d(TAG, "内存偏低，清理图标与弹幕缓存")
+            Log.d(TAG, "内存偏低，清理图标缓存")
         }
     }
 
@@ -284,13 +348,21 @@ class OverlayService : Service() {
 
     private fun attachOverlay(orientationOverride: Int? = null) {
         if (danmakuView != null) return
+        settings = SettingsStore.settings.value
         if (!settings.enabled) return
         if (!Permissions.canDrawOverlays(this)) {
             Log.w(TAG, "没有悬浮窗权限")
+            RuntimeState.setOverlayReady(false)
+            RuntimeState.note("缺少悬浮窗权限，弹幕无法显示")
             return
         }
         val orientation = orientationOverride ?: resources.configuration.orientation
         if (!settings.displayOrientation.matches(orientation)) return
+
+        // 失败退避：ROM 短暂拒绝 addView 时不要每 20 秒硬撞，逐步放宽重试间隔
+        val now = SystemClock.elapsedRealtime()
+        if (attachBackoffMs > 0L && now - lastAttachAttemptAt < attachBackoffMs) return
+        lastAttachAttemptAt = now
 
         val view = DanmakuView(this).apply {
             config = settings.toConfig()
@@ -300,15 +372,27 @@ class OverlayService : Service() {
         try {
             windowManager.addView(view, buildLayoutParams())
             danmakuView = view
+            attachBackoffMs = 0L
             DanmakuBus.attach(view)
+            RuntimeState.note("")
+            refreshForegroundNotification()
         } catch (t: Throwable) {
             Log.e(TAG, "添加悬浮层失败", t)
+            attachBackoffMs = if (attachBackoffMs == 0L) {
+                1_000L
+            } else {
+                (attachBackoffMs * 2).coerceAtMost(maxAttachBackoffMs)
+            }
+            RuntimeState.setOverlayReady(false)
+            RuntimeState.note("悬浮层挂载失败，${attachBackoffMs / 1000} 秒后重试")
+            runCatching { windowManager.removeViewImmediate(view) }
         }
     }
 
     private fun detachOverlay() {
         val view = danmakuView ?: return
         DanmakuBus.detach(view)
+        view.onReadyChanged = null
         view.pauseRendering()
         try {
             windowManager.removeView(view)
@@ -316,6 +400,85 @@ class OverlayService : Service() {
             // ignore
         }
         danmakuView = null
+        RuntimeState.setOverlayReady(false)
+    }
+
+    /**
+     * 自愈：权限、方向、窗口挂载状态全部核对一遍，能修的直接修。
+     * 由解锁广播、界面回到前台与看门狗共同调用。
+     */
+    fun ensureOverlay() {
+        settings = SettingsStore.settings.value
+        if (!settings.enabled) return
+        if (!Permissions.canDrawOverlays(this)) {
+            if (danmakuView != null) detachOverlay()
+            RuntimeState.note("缺少悬浮窗权限，弹幕无法显示")
+            return
+        }
+        if (!isOrientationAllowed(settings)) {
+            if (danmakuView != null) detachOverlay()
+            return
+        }
+        val view = danmakuView
+        if (view == null) {
+            attachOverlay()
+            return
+        }
+        if (!view.isAttachedToWindow) {
+            Log.w(TAG, "悬浮层不在窗口上，重建")
+            detachOverlay()
+            attachBackoffMs = 0L
+            attachOverlay()
+            return
+        }
+        view.ensureRendering()
+        if (view.isRenderable()) RuntimeState.setOverlayReady(true)
+    }
+
+    /** 看门狗主体：处理「服务还活着但悬浮层/渲染已经不正常」的情况。 */
+    private fun checkHealth() {
+        settings = SettingsStore.settings.value
+        if (!settings.enabled) {
+            if (danmakuView != null) detachOverlay()
+            return
+        }
+        if (!Permissions.canDrawOverlays(this)) {
+            if (danmakuView != null) detachOverlay()
+            RuntimeState.note("悬浮窗权限已被关闭")
+            return
+        }
+        if (!isOrientationAllowed(settings)) {
+            if (danmakuView != null) detachOverlay()
+            return
+        }
+
+        val view = danmakuView
+        if (view == null) {
+            attachOverlay()
+            return
+        }
+        if (!view.isAttachedToWindow) {
+            Log.w(TAG, "悬浮层被系统移除，自动重建")
+            detachOverlay()
+            attachBackoffMs = 0L
+            attachOverlay()
+            return
+        }
+        // 窗口在、但长时间量不出尺寸：同样重建一次
+        if ((view.width <= 0 || view.height <= 0) &&
+            SystemClock.elapsedRealtime() - lastAttachAttemptAt > 8_000L
+        ) {
+            Log.w(TAG, "悬浮层尺寸异常，重建")
+            detachOverlay()
+            attachBackoffMs = 0L
+            attachOverlay()
+            return
+        }
+        view.ensureRendering()
+        if (view.isRenderable() && !RuntimeState.overlayReady) {
+            RuntimeState.setOverlayReady(true)
+            refreshForegroundNotification()
+        }
     }
 
     private fun updateOverlay() {
@@ -324,7 +487,10 @@ class OverlayService : Service() {
         try {
             windowManager.updateViewLayout(view, buildLayoutParams())
         } catch (t: Throwable) {
-            Log.w(TAG, "更新悬浮层失败", t)
+            Log.w(TAG, "更新悬浮层失败，重建窗口", t)
+            detachOverlay()
+            attachBackoffMs = 0L
+            attachOverlay()
         }
     }
 
@@ -388,33 +554,60 @@ class OverlayService : Service() {
         }
     }
 
-    private fun buildNotification() = NotificationCompat.Builder(this, currentChannelId())
-        .setSmallIcon(R.drawable.ic_notification)
-        .setContentTitle("弹幕通知运行中")
-        .setContentText("所选应用的新消息将以弹幕显示")
-        .setOngoing(true)
-        .setShowWhen(false)
-        .setCategory(NotificationCompat.CATEGORY_SERVICE)
-        .setPriority(NotificationCompat.PRIORITY_LOW)
-        .setContentIntent(
-            PendingIntent.getActivity(
-                this,
-                11,
-                Intent(this, MainActivity::class.java),
-                pendingFlags(),
-            ),
-        )
-        .addAction(
-            0,
-            "停止",
-            PendingIntent.getService(
-                this,
-                12,
-                Intent(this, OverlayService::class.java).setAction(ACTION_STOP),
-                pendingFlags(),
-            ),
-        )
-        .build()
+    private fun buildNotification(): android.app.Notification {
+        val ready = RuntimeState.overlayReady
+        val text = when {
+            !SettingsStore.settings.value.enabled -> "已停止"
+            ready -> "所选应用的新消息将以弹幕显示"
+            else -> "正在挂载悬浮层，若长时间无弹幕请在应用内运行自检"
+        }
+        return NotificationCompat.Builder(this, currentChannelId())
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("弹幕通知运行中")
+            .setContentText(text)
+            .setOngoing(true)
+            .setShowWhen(false)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this,
+                    11,
+                    Intent(this, MainActivity::class.java),
+                    pendingFlags(),
+                ),
+            )
+            .addAction(
+                0,
+                "停止",
+                PendingIntent.getService(
+                    this,
+                    12,
+                    Intent(this, OverlayService::class.java).setAction(ACTION_STOP),
+                    pendingFlags(),
+                ),
+            )
+            .build()
+    }
+
+    /** 挂载状态变化时刷新前台通知，避免界面显示「运行中」但实际没挂上。 */
+    private fun refreshForegroundNotification() {
+        val ready = RuntimeState.overlayReady
+        if (lastNotifiedReady == ready) return
+        lastNotifiedReady = ready
+        // Android 13+ 未授予通知权限时 notify 会被系统忽略，先做一次显式检查
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        try {
+            NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Throwable) {
+            // 通知渠道被用户删除等场景，忽略即可
+        }
+    }
 
     private fun currentChannelId(): String =
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
@@ -482,6 +675,9 @@ class OverlayService : Service() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            // 解锁与「屏保结束」也当作恢复信号：部分 ROM 只发其中一个
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_DREAMING_STOPPED)
         }
         ContextCompat.registerReceiver(
             this,
@@ -493,10 +689,18 @@ class OverlayService : Service() {
     }
 
     private fun sendTestDanmaku() {
-        if (danmakuView == null) {
-            attachOverlay()
+        settings = SettingsStore.settings.value
+        if (!settings.enabled) {
+            Toast.makeText(this, "弹幕已关闭，请先开启", Toast.LENGTH_SHORT).show()
+            return
         }
-        val view = danmakuView ?: return
+        if (danmakuView == null) attachOverlay()
+        val view = danmakuView
+        if (view == null) {
+            Toast.makeText(this, "悬浮层未就绪，请检查悬浮窗权限", Toast.LENGTH_SHORT).show()
+            return
+        }
+        view.ensureRendering()
         val samples = listOf(
             Triple(ChatPackages.WECHAT, "小林", "今晚一起吃饭吗？"),
             Triple(ChatPackages.QQ, "产品群", "新版本已经发到群里了，大家看下"),
@@ -610,6 +814,7 @@ class OverlayService : Service() {
             receiverRegistered = false
         }
         detachOverlay()
+        RuntimeState.setOverlayReady(false)
         AppIconLoader.clear()
         StatsStore.sessionEnd()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)

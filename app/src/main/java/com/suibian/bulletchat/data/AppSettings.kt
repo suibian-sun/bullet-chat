@@ -95,12 +95,17 @@ data class AppSettings(
      * 是否允许该应用的通知进入弹幕。
      *
      * - 关闭过滤：只看「通知来源」
-     * - 白名单：白名单优先于「通知来源」，加进白名单的应用直接放行
+     * - 白名单：白名单优先于「通知来源」，加进白名单的应用直接放行；
+     *   白名单为空时回退为「通知来源」，避免一勾切换就整机静音
      * - 黑名单：在「通知来源」的基础上排除名单内的应用
      */
     fun accepts(packageName: String): Boolean = when (filterMode) {
         FilterMode.OFF -> packageName in selectedPackages
-        FilterMode.WHITELIST -> packageName in filterPackages
+        // 白名单为空时不要变成「整机静音」：回退到通知来源，
+        // 否则用户刚切到白名单还没勾应用，会以为功能坏了
+        FilterMode.WHITELIST ->
+            if (filterPackages.isEmpty()) packageName in selectedPackages
+            else packageName in filterPackages
         FilterMode.BLACKLIST -> packageName in selectedPackages && packageName !in filterPackages
     }
 

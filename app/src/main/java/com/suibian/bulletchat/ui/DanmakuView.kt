@@ -9,6 +9,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.text.TextPaint
 import android.util.AttributeSet
@@ -88,6 +89,9 @@ class DanmakuView @JvmOverloads constructor(
 
     var onDanmakuClick: ((DanmakuMessage) -> Unit)? = null
     var onDanmakuLongClick: ((DanmakuMessage) -> Unit)? = null
+
+    /** 视图是否已经可以承载弹幕（挂载 + 完成布局）变化时回调，用于对外暴露运行状态。 */
+    var onReadyChanged: ((Boolean) -> Unit)? = null
 
     private val density = resources.displayMetrics.density
     private val spToPx = TypedValue.applyDimension(
@@ -172,23 +176,53 @@ class DanmakuView @JvmOverloads constructor(
         }
     }
 
+    /** 视图当前是否可承载弹幕：已挂载且已测量出尺寸。 */
+    fun isRenderable(): Boolean = isAttachedToWindow && width > 0 && height > 0
+
     /**
      * 立即渲染一条弹幕。
-     * 视图尚未完成布局时直接丢弃——不缓存、不在之后补播。
+     * 视图尚未完成布局时返回 false，由投递方在极短窗口内重试；
+     * 若此前因息屏被暂停、而系统此刻已可交互，则顺带恢复渲染。
      */
     fun push(message: DanmakuMessage): Boolean {
         if (width <= 0 || height <= 0) return false
+        if (paused && isInteractive()) resumeRendering()
         enqueue(buildItem(message))
         return true
+    }
+
+    /** 系统是否处于可交互状态（亮屏且未休眠）。 */
+    private fun isInteractive(): Boolean {
+        val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return power?.isInteractive ?: true
+    }
+
+    /**
+     * 自愈入口：亮屏后若仍停在暂停态，直接恢复渲染。
+     * 部分 ROM 不投递 ACTION_SCREEN_ON，只靠广播会让弹幕永久停住。
+     */
+    fun ensureRendering() {
+        if (!isAttachedToWindow) return
+        if (paused && isInteractive()) paused = false
+        if (!paused && !running && (items.isNotEmpty() || waiting.isNotEmpty())) startLoop()
     }
 
     /** 视图可绘制后再执行一次动作（用于测试弹幕，不缓存任何消息）。 */
     fun whenReady(action: () -> Unit) {
         if (width > 0 && height > 0) {
             action()
-        } else {
-            readyAction = action
+            return
         }
+        readyAction = action
+        // 兜底：个别 ROM 不会给悬浮窗派发布局，1.5 秒后仍尝试执行一次，避免测试按钮毫无反应
+        handler.removeCallbacks(readyFallback)
+        handler.postDelayed(readyFallback, 1_500L)
+    }
+
+    private val readyFallback = Runnable {
+        val action = readyAction ?: return@Runnable
+        readyAction = null
+        action()
     }
 
     fun clearAll() {
@@ -335,8 +369,10 @@ class DanmakuView @JvmOverloads constructor(
         laneHeight = newLane
         readyAction?.let {
             readyAction = null
+            handler.removeCallbacks(readyFallback)
             it()
         }
+        onReadyChanged?.invoke(w > 0 && h > 0)
         if (items.isNotEmpty()) startLoop()
     }
 
@@ -572,10 +608,17 @@ class DanmakuView @JvmOverloads constructor(
         startLoop()
     }
 
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        // 窗口重新可见（解锁、切换任务）时补一次渲染，避免停在暂停态
+        if (visibility == View.VISIBLE) ensureRendering()
+    }
+
     override fun onDetachedFromWindow() {
         attached = false
         stopLoop()
         handler.removeCallbacks(longPressAction)
+        onReadyChanged?.invoke(false)
         super.onDetachedFromWindow()
     }
 }

@@ -24,6 +24,8 @@ import androidx.core.content.ContextCompat
 import com.suibian.bulletchat.R
 import com.suibian.bulletchat.data.SettingsStore
 import com.suibian.bulletchat.data.StatsStore
+import com.suibian.bulletchat.service.OverlayService
+import com.suibian.bulletchat.service.RuntimeState
 import com.suibian.bulletchat.util.Permissions
 
 /** 大号圆形启动按钮，带呼吸光环与按压反馈。 */
@@ -201,15 +203,23 @@ class LaunchPage(
 
     fun refresh() {
         val settings = SettingsStore.settings.value
+        val running = settings.enabled && OverlayService.isRunning
+        val ready = running && RuntimeState.overlayReady
         button.running = settings.enabled
         val stats = StatsStore.snapshot()
 
-        statusTitle.text = if (settings.enabled) "弹幕已开启" else "弹幕已关闭"
+        statusTitle.text = when {
+            !settings.enabled -> "弹幕已关闭"
+            ready -> "弹幕已开启"
+            running -> "正在挂载悬浮层…"
+            else -> "服务正在恢复…"
+        }
         statusTitle.setTextColor(if (settings.enabled) Palette.TEXT else Palette.TEXT_DIM)
-        statusSub.text = if (settings.enabled) {
-            "轻点按钮可随时停止，消息会继续在后台记录"
-        } else {
-            "轻点按钮开启，微信 / QQ 消息将化为弹幕"
+        statusSub.text = when {
+            !settings.enabled -> "轻点按钮开启，微信 / QQ 消息将化为弹幕"
+            ready -> "轻点按钮可随时停止，消息会继续在后台记录"
+            running -> RuntimeState.lastIssue.ifBlank { "窗口正在挂载，稍后即可显示弹幕" }
+            else -> "正在自动恢复弹幕服务，若长时间无变化请到设置里运行自检"
         }
 
         todayText.text = stats.todayForwarded.toString()

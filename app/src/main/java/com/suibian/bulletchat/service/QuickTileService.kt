@@ -68,10 +68,16 @@ class QuickTileService : TileService() {
     private fun updateTile() {
         val tile: Tile = qsTile ?: return
         val enabled = SettingsStore.settings.value.enabled
-        tile.state = if (enabled) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        // 开关打开不等于服务真的活着：磁贴按实际运行状态显示，避免误导
+        val running = enabled && OverlayService.isRunning
+        tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = getString(R.string.app_name)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = if (enabled) "运行中" else "已停止"
+            tile.subtitle = when {
+                !enabled -> "已停止"
+                running -> "运行中"
+                else -> "恢复中"
+            }
         }
         runCatching {
             tile.icon = Icon.createWithResource(this, R.drawable.ic_notification)
